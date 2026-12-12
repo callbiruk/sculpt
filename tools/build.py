@@ -8,5 +8,9 @@ s=s.replace(a,'<link rel="apple-touch-icon" href="apple-touch-icon.png"><link re
 b="var l=document.createElement('link');l.rel='apple-touch-icon';l.href=c.toDataURL('image/png');h.appendChild(l)"
 if b in s and "if(!document.querySelector('link[rel=apple-touch-icon]'))" not in s:
     s=s.replace(b,"if(!document.querySelector('link[rel=apple-touch-icon]')){"+b+"}")
-pathlib.Path(__file__).resolve().parent.parent.joinpath('index.html').write_text(s)
-print('index.html built')
+import re,json
+root=pathlib.Path(__file__).resolve().parent.parent
+root.joinpath('index.html').write_text(s)
+m=re.search(r"APP_VERSION='([^']+)',APP_BUILD='([^']+)'",s)
+root.joinpath('version.json').write_text(json.dumps({'version':m.group(1),'build':m.group(2)})+'\n')
+print('built',m.group(1),m.group(2))
