@@ -1261,10 +1261,97 @@ const r05=v=>Math.round(v*2)/2, r1=v=>Math.round(v*10)/10;
 const dayCol=c=>st.settings.accent==='plates'?`var(--${c})`:'var(--acc)';
 const onCol=c=>st.settings.accent==='plates'?ONDAY[c]:(ACC[st.settings.accent]||ACC.ember).on;
 
+/* ---------- Local database (IndexedDB) ----------
+   Every entry is its own record: sessions (one per workout day, with its sets), body (one per day),
+   habits (one per day), notes (one per exercise), meta (settings, plan, profile, badges…).
+   localStorage keeps a second full copy. Daily + safety snapshots live in "snapshots". */
+const LDB={db:null,ok:false,cache:new Map(),timer:null,busy:null,again:false,persisted:null,usage:null,snaps:[],err:false};
+const LSTORES=['sessions','body','habits','notes','meta'],SPLIT=['sessions','body','habits','exNotes'];
+function ldbOpen(){return new Promise((res,rej)=>{try{if(!window.indexedDB)return rej(new Error('no idb'));const r=indexedDB.open('sculpt',1);
+  r.onupgradeneeded=()=>{const d=r.result;[...LSTORES,'snapshots'].forEach(n=>{if(!d.objectStoreNames.contains(n))d.createObjectStore(n,{keyPath:'id'})})};
+  r.onsuccess=()=>{const d=r.result;d.onversionchange=()=>{try{d.close()}catch(e){}};d.onclose=()=>{LDB.db=null};res(d)};r.onerror=()=>rej(r.error);r.onblocked=()=>rej(new Error('blocked'))}catch(e){rej(e)}})}
+async function ldbDb(){if(!LDB.db)LDB.db=await ldbOpen();return LDB.db}
+const idbAll=async s=>{const d=await ldbDb();return new Promise((res,rej)=>{const q=d.transaction(s).objectStore(s).getAll();q.onsuccess=()=>res(q.result||[]);q.onerror=()=>rej(q.error)})};
+const idbTx=async(stores,fn)=>{const d=await ldbDb();return new Promise((res,rej)=>{let t;try{t=d.transaction(stores,'readwrite',{durability:'strict'})}catch(e){t=d.transaction(stores,'readwrite')}
+  fn(t);t.oncomplete=()=>res();t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error||new Error('aborted'))})};
+function ldbRecords(s){const m=new Map(),put=(store,id,data)=>{if(data!==undefined)m.set(store+'|'+id,{store,id,data})};
+  for(const k in s.sessions||{})put('sessions',k,s.sessions[k]);
+  (s.body||[]).forEach(e=>{if(e&&e.d)put('body',e.d,e)});
+  for(const k in s.habits||{})put('habits',k,s.habits[k]);
+  for(const k in s.exNotes||{})put('notes',k,s.exNotes[k]);
+  for(const k in s)if(!SPLIT.includes(k)&&k[0]!=='_')put('meta',k,s[k]);
+  return m}
+function ldbQueue(){if(!LDB.ok)return;clearTimeout(LDB.timer);LDB.timer=setTimeout(ldbSync,200)}
+function ldbSync(){if(!LDB.ok)return Promise.resolve();if(LDB.busy){LDB.again=true;return LDB.busy}clearTimeout(LDB.timer);
+  LDB.busy=(async()=>{const prev=new Map(LDB.cache);try{
+    const m=ldbRecords(st),now=Date.now(),puts=[],dels=[];
+    for(const [k,r] of m){const j=JSON.stringify(r.data);if(LDB.cache.get(k)!==j){puts.push(r);LDB.cache.set(k,j)}}
+    for(const k of [...LDB.cache.keys()])if(!m.has(k)){const i=k.indexOf('|');dels.push([k.slice(0,i),k.slice(i+1)]);LDB.cache.delete(k)}
+    if(puts.length||dels.length)await idbTx(LSTORES,t=>{puts.forEach(r=>t.objectStore(r.store).put({id:r.id,data:r.data,t:now}));dels.forEach(([s,id])=>t.objectStore(s).delete(id));t.objectStore('meta').put({id:'_savedAt',data:st._t||now,t:now})});
+    if(LDB.err){LDB.err=false;if(tab==='settings')renderSettings()}
+    await ldbDaily();
+  }catch(e){LDB.cache=prev;if(!LDB.err){LDB.err=true;if(tab==='settings')renderSettings()}}
+  finally{LDB.busy=null;if(LDB.again){LDB.again=false;ldbQueue()}}})();return LDB.busy}
+const stHasData=s=>Object.keys(s.sessions||{}).length||(s.body||[]).length||Object.keys(s.habits||{}).length;
+async function ldbSnaps(){try{LDB.snaps=(await idbAll('snapshots')).map(r=>({id:r.id,t:r.t,label:r.label,n:r.n})).sort((a,b)=>b.t-a.t)}catch(e){}return LDB.snaps}
+async function ldbSnapshot(label,id){if(!LDB.ok||!stHasData(st))return;const t=Date.now();
+  await idbTx(['snapshots'],x=>x.objectStore('snapshots').put({id:id||('s'+t),t,label,n:Object.keys(st.sessions).length,data:cl(st)}));
+  const all=await ldbSnaps(),old=all.slice(20);if(old.length)await idbTx(['snapshots'],x=>old.forEach(s=>x.objectStore('snapshots').delete(s.id)));await ldbSnaps()}
+async function ldbDaily(){const id='day-'+dkey(new Date());if(LDB.snaps.some(s=>s.id===id))return;await ldbSnapshot('Daily snapshot',id)}
+function unionInto(a,b){/* add everything from b that a doesn't have — never drop an entry */
+  for(const k in b.sessions||{})if(!a.sessions[k])a.sessions[k]=b.sessions[k];
+  const have=new Set((a.body||[]).map(e=>e.d));(b.body||[]).forEach(e=>{if(e&&e.d&&!have.has(e.d))a.body.push(e)});
+  for(const k in b.habits||{})if(!a.habits[k])a.habits[k]=b.habits[k];
+  for(const k in b.exNotes||{})if(!(k in a.exNotes))a.exNotes[k]=b.exNotes[k];
+  a.badges={...(b.badges||{}),...(a.badges||{})};return a}
+async function ldbLoad(){let changed=false;
+  try{await ldbDb();
+    const [ses,bod,hab,not,met]=await Promise.all(LSTORES.map(idbAll));
+    LDB.ok=true;
+    const has=ses.length||bod.length||hab.length||not.length||met.some(r=>r.id[0]!=='_');
+    if(has){
+      const D={sessions:{},body:[],habits:{},exNotes:{}};met.forEach(r=>{if(r.id[0]!=='_')D[r.id]=r.data});
+      ses.forEach(r=>D.sessions[r.id]=r.data);bod.forEach(r=>D.body.push(r.data));hab.forEach(r=>D.habits[r.id]=r.data);not.forEach(r=>D.exNotes[r.id]=r.data);
+      for(const [k,r] of ldbRecords(D))LDB.cache.set(k,JSON.stringify(r.data));
+      const dbT=(met.find(r=>r.id==='_savedAt')||{}).data||0,before=JSON.stringify(st);
+      if((st._t||0)>dbT||!stHasData(D)&&stHasData(st))unionInto(st,D);
+      else{const ls=st;D._t=dbT;st=unionInto(D,ls);if(!st.settings)st.settings=ls.settings}
+      normalize();changed=JSON.stringify(st)!==before;if(changed)S.set('sc1',st)}
+    await ldbSnaps();await ldbSync();
+  }catch(e){LDB.ok=false;LDB.err=true}
+  try{if(navigator.storage&&navigator.storage.persist){LDB.persisted=await navigator.storage.persisted();if(!LDB.persisted)LDB.persisted=await navigator.storage.persist()}}catch(e){}
+  try{if(navigator.storage&&navigator.storage.estimate)LDB.usage=(await navigator.storage.estimate()).usage}catch(e){}
+  return changed}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')ldbSync()});
+window.addEventListener('pagehide',()=>{ldbSync()});
+/* Files: export & import */
+async function saveFile(name,text,type){
+  let dl=null;try{dl=window.claude&&window.claude.use?await window.claude.use('downloads'):null}catch(e){}
+  if(dl){await dl.save({filename:name,data:text});return true}
+  const blob=new Blob([text],{type});
+  try{const f=new File([blob],name,{type});if(/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)&&navigator.canShare&&navigator.canShare({files:[f]})){await navigator.share({files:[f]});return true}}
+  catch(e){if(e&&e.name==='AbortError')return false}
+  const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),5000);return true}
+const backupText=()=>JSON.stringify({...cl(st),_app:'Sculpt',_exportedAt:new Date().toISOString()},null,1);
+function setsCsv(){const q=v=>{const s=v==null?'':String(v);return /[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s};
+  const rows=[['date','workout','exercise','set','weight','unit','reps','effort_rpe','time']];
+  Object.keys(st.sessions).sort().forEach(d=>{const s=st.sessions[d];for(const ex in s.sets||{})(s.sets[ex]||[]).forEach((x,i)=>rows.push([d,s.name||'',ex,i+1,x.w??'',x.u||'',x.r??'',x.rpe??'',x.t?new Date(x.t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):''])) });
+  return rows.map(r=>r.map(q).join(',')).join('\n')}
+function mergeBackup(o){if(!o||typeof o!=='object'||typeof o.sessions!=='object'||!o.sessions)throw new Error('bad');
+  const n=cl(st);Object.assign(n.sessions,o.sessions);
+  const bm=new Map((n.body||[]).map(e=>[e.d,e]));(Array.isArray(o.body)?o.body:[]).forEach(e=>{if(e&&e.d)bm.set(e.d,{...(bm.get(e.d)||{}),...e})});n.body=[...bm.values()];
+  n.habits={...n.habits,...(o.habits||{})};n.exNotes={...n.exNotes,...(o.exNotes||{})};n.swaps={...n.swaps,...(o.swaps||{})};n.badges={...(o.badges||{}),...n.badges};
+  if(o.settings)n.settings={...n.settings,...o.settings,weights:{...(n.settings.weights||{}),...(o.settings.weights||{})}};
+  if(o.program)n.program=o.program;if(o.profile)n.profile={...n.profile,...o.profile};
+  return n}
+const plu=(n,a,b)=>`${n} ${n===1?a:(b||a+'s')}`;
+const ago=t=>{if(!t)return 'never';const d=Math.floor((Date.now()-t)/864e5);return d<=0?'today':d===1?'yesterday':`${d} days ago`};
+const kb=b=>b==null?'':b<1e6?`${Math.max(1,Math.round(b/1024))} KB`:`${(b/1048576).toFixed(1)} MB`;
+
 /* ---------- Cloud sync (db) with local cache ---------- */
 let cloud=null,base='',syncState='local';
 const Q={dirty:new Set(),busy:new Set(),timer:null};
-function persist(...areas){S.set('sc1',st);if(!cloud)return;areas.forEach(a=>Q.dirty.add(a));clearTimeout(Q.timer);Q.timer=setTimeout(flush,700)}
+function persist(...areas){st._t=Date.now();S.set('sc1',st);ldbQueue();if(!cloud)return;areas.forEach(a=>Q.dirty.add(a));clearTimeout(Q.timer);Q.timer=setTimeout(flush,700)}
 async function flush(){
   for(const a of [...Q.dirty]){if(Q.busy.has(a))continue;Q.dirty.delete(a);Q.busy.add(a);
     try{await writeArea(a);if(syncState!=='cloud'){syncState='cloud';if(tab==='settings')renderSettings()}}
@@ -1664,11 +1751,17 @@ function renderSettings(){
      <div class="srow"><div class="lab"><b>Keep screen on</b><span>During a workout, where supported</span></div>${sw('wake',s.wake,'Keep screen on')}</div>
    </div></section>
    <section class="blk"><div class="sh"><h2 class="disp">Your data</h2></div><div class="panel">
-     <div class="sync ${sync[0]}"><i></i><span>${sync[1]}</span></div>
-     <div class="btnwrap"><button class="btn" id="bkSave">${ICON.dl}Save backup</button><button class="btn" id="bkCopy">${ICON.copy}Copy backup</button>
-       <label class="btn" for="bkFile">${ICON.ul}Restore<input type="file" id="bkFile" accept=".json,.txt,application/json,text/plain" hidden></label></div>
+     <div class="sync ${LDB.ok&&!LDB.err?'cloud':LDB.err?'err':''}"><i></i><span>${LDB.ok&&!LDB.err?`Saved on this device in a local database: ${plu(Object.keys(st.sessions).length,'workout')}, ${plu(st.body.length,'body entry','body entries')}, ${plu(Object.keys(st.habits).length,'habit day')}${LDB.usage?` · ${kb(LDB.usage)}`:''}`:LDB.err?'The local database had a problem saving. A second copy is kept in browser storage. Export a backup to be safe.':'Opening the local database…'}</span></div>
+     <div class="sync ${LDB.persisted?'cloud':''}"><i></i><span>${LDB.persisted?'Protected storage is on: the browser won’t clear this data to free up space.':'Storage protection not granted by this browser. On iPhone, add the app to your Home Screen so Safari keeps its data.'}</span></div>
+     ${cloud||syncState!=='local'?`<div class="sync ${sync[0]}"><i></i><span>${sync[1]}</span></div>`:''}
+     <div class="srow"><div class="lab"><b>Last exported backup</b><span>${ago(st.lastBackup)}. Export now and then and keep the file in Files, iCloud or email.</span></div></div>
+     <div class="btnwrap"><button class="btn" id="bkSave">${ICON.dl}Export backup</button><button class="btn" id="bkCsv">${ICON.dl}Export sets (CSV)</button>
+       <label class="btn" for="bkFile">${ICON.ul}Import backup<input type="file" id="bkFile" accept=".json,.txt,application/json,text/plain" hidden></label><button class="btn" id="bkCopy">${ICON.copy}Copy backup</button></div>
+     <p class="muted" style="margin:0;font-size:12.5px">Import adds the file’s workouts and entries to what’s already here; nothing is deleted.</p>
      <textarea class="inp mono" id="bkArea" readonly hidden aria-label="Backup data"></textarea>
-     <div class="srow"><div class="lab"><b>Erase everything</b><span>Workouts, notes, records, body and plan</span></div><button class="btn danger" id="wipe">Erase</button></div>
+     <div class="srow"><div class="lab"><b>Automatic snapshots</b><span>A full copy is saved each day you use the app and before any import, restore or erase. The newest 20 are kept.</span></div></div>
+     ${LDB.snaps.length?LDB.snaps.slice(0,8).map(x=>`<div class="srow"><div class="lab"><b>${esc(x.label)}</b><span>${new Date(x.t).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})} · ${plu(x.n,'workout')}</span></div><button class="btn" data-snap="${esc(x.id)}">Restore</button></div>`).join(''):`<p class="empty">Your first snapshot is made once you log something.</p>`}
+     <div class="srow"><div class="lab"><b>Erase everything</b><span>Workouts, notes, records, body and plan. A safety snapshot is kept so you can undo it.</span></div><button class="btn danger" id="wipe">Erase</button></div>
    </div></section>
    <section class="blk"><div class="sh"><h2 class="disp">Install</h2></div><div class="panel"><p class="empty">Open this page in Safari or Chrome on your phone, tap Share (or ⋮), then <b style="color:var(--fg)">Add to Home Screen</b>. It opens full-screen like an app.</p></div></section>`;
 }
@@ -1680,13 +1773,17 @@ $('tab-settings').addEventListener('click',async e=>{
   if(e.target.closest('#testVoice')){const ov=st.settings.voice;st.settings.voice=true;speak('Hip thrust. 4 sets of 8 to 12 reps.',true);st.settings.voice=ov;return}
   const pf=e.target.closest('[data-pf]');if(pf){st.profile[pf.dataset.pf]=pf.dataset.v;persist('extras');render();return}
   if(e.target.closest('#pfRedo')){st.profile.onboarded=false;openOnboarding();return}
-  if(e.target.closest('#bkCopy')){const txt=JSON.stringify(st);try{await navigator.clipboard.writeText(txt);toast('Backup copied')}catch(err){const a=$('bkArea');a.value=txt;a.hidden=false;a.select();toast('Select all and copy the text below')}return}
-  if(e.target.closest('#bkSave')){let dl=null;try{dl=window.claude&&window.claude.use?await window.claude.use('downloads'):null}catch(err){}
-    if(!dl){const a=$('bkArea');a.value=JSON.stringify(st);a.hidden=false;a.select();toast('Copy the text below to keep a backup');return}
-    try{await dl.save({filename:`press-curl-backup-${dkey(now)}.json`,data:JSON.stringify(st,null,1)});toast('Backup ready')}catch(err){if(err&&err.code!=='declined'&&err.code!=='cancelled')toast('Could not save the file. Use Copy backup instead.')}return}
-  const w=e.target.closest('#wipe');if(w){arm(w,'wipe','Tap again to erase',()=>{const old=Object.keys(st.sessions).map(k=>'s:'+k);
-    st={settings:{...DEF_SETTINGS,theme:st.settings.theme,accent:st.settings.accent,unit:st.settings.unit,start:st.settings.start},program:null,body:[],sessions:{},exNotes:{}};
-    persist('settings','program','body','exnotes',...old);toast('All data erased');render()})}
+  if(e.target.closest('#bkCopy')){const txt=backupText();try{await navigator.clipboard.writeText(txt);toast('Backup copied')}catch(err){const a=$('bkArea');a.value=txt;a.hidden=false;a.select();toast('Select all and copy the text below')}return}
+  if(e.target.closest('#bkSave')){try{await ldbSync();if(await saveFile(`sculpt-backup-${dkey(new Date())}.json`,backupText(),'application/json')){st.lastBackup=Date.now();persist('extras');toast('Backup exported');renderSettings()}}
+    catch(err){if(err&&err.code!=='declined'&&err.code!=='cancelled'){const a=$('bkArea');a.value=backupText();a.hidden=false;a.select();toast('Could not save the file. Copy the text below instead.')}}return}
+  if(e.target.closest('#bkCsv')){try{await saveFile(`sculpt-sets-${dkey(new Date())}.csv`,setsCsv(),'text/csv')&&toast('Sets exported')}catch(err){if(err&&err.code!=='declined'&&err.code!=='cancelled')toast('Could not save the file')}return}
+  const sn=e.target.closest('[data-snap]');if(sn){arm(sn,'snap'+sn.dataset.snap,'Tap again to restore',async()=>{try{
+      const d=await ldbDb(),rec=await new Promise((res,rej)=>{const q=d.transaction('snapshots').objectStore('snapshots').get(sn.dataset.snap);q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)});
+      if(!rec)throw 0;await ldbSnapshot('Before restoring a snapshot');const old=Object.keys(st.sessions);
+      st=cl(rec.data);normalize();persist('settings','program','body','exnotes','extras',...new Set([...old,...Object.keys(st.sessions)].map(k=>'s:'+k)));applyTheme();startEl.value=st.settings.start;await ldbSync();render();toast('Snapshot restored')}catch(err){toast('Could not restore that snapshot')}});return}
+  const w=e.target.closest('#wipe');if(w){arm(w,'wipe','Tap again to erase',async()=>{try{await ldbSnapshot('Before erasing everything')}catch(err){}const old=Object.keys(st.sessions).map(k=>'s:'+k);
+    st={settings:{...DEF_SETTINGS,theme:st.settings.theme,accent:st.settings.accent,unit:st.settings.unit,start:st.settings.start},program:null,body:[],sessions:{},exNotes:{}};normalize();
+    persist('settings','program','body','exnotes','extras',...old);toast('All data erased. Undo it from Automatic snapshots.');render()})}
 });
 $('tab-settings').addEventListener('change',async e=>{
   if(e.target.id==='pfName'){st.profile.name=e.target.value.trim().slice(0,24);persist('extras');return}
@@ -1695,11 +1792,10 @@ $('tab-settings').addEventListener('change',async e=>{
   if(e.target.id==='pfHt'){const v=parseFloat(e.target.value.replace(',','.'));st.profile.ht=v>0?((st.profile.bu||U())==='kg'?v:v*2.54):null;persist('extras');render();return}
   if(e.target.id==='setStart'){st.settings.start=e.target.value||'18:00';startEl.value=st.settings.start;persist('settings');return}
   if(e.target.id==='bkFile'){const f=e.target.files&&e.target.files[0];if(!f)return;
-    try{const o=JSON.parse(await f.text());if(!o||typeof o.sessions!=='object')throw 0;
-      const old=Object.keys(st.sessions);
-      st={settings:{...DEF_SETTINGS,...(o.settings||{})},program:o.program||null,body:Array.isArray(o.body)?o.body:[],sessions:o.sessions,exNotes:o.exNotes||{}};normalize();
-      persist('settings','program','body','exnotes',...new Set([...old,...Object.keys(st.sessions)].map(k=>'s:'+k)));applyTheme();startEl.value=st.settings.start;render();toast('Backup restored');
-    }catch(err){toast('That file is not a Sculpt backup')}}
+    try{const o=JSON.parse(await f.text()),n=mergeBackup(o);try{await ldbSnapshot('Before importing a backup')}catch(err){}
+      const add=Object.keys(o.sessions).filter(k=>!st.sessions[k]).length;st=n;normalize();
+      persist('settings','program','body','exnotes','extras',...Object.keys(st.sessions).map(k=>'s:'+k));applyTheme();startEl.value=st.settings.start;await ldbSync();render();toast(`Backup imported: ${add} new workout${add===1?'':'s'} added`);
+    }catch(err){toast('That file is not a Sculpt backup')}e.target.value=''}
 });
 
 /* ---------- Coach ---------- */
@@ -2127,6 +2223,7 @@ async function shareSummary(k){const c=shareCanvas(k);let dl=null;try{dl=window.
   openSheet(`${sheetHead('Workout summary','Press and hold the image to save or share it')}<div class="sbody"><img class="shareimg" src="${c.toDataURL('image/png')}" alt="Workout summary card"><button class="btn pri" data-close>Done</button></div>`)}
 
 /* ---- Onboarding & profile ---- */
+function backupNudge(){try{const n=Object.keys(st.sessions).length;if(n>=5&&Date.now()-(st.lastBackup||0)>14*864e5&&Date.now()-(st._nudge||0)>3*864e5){st._nudge=Date.now();S.set('sc1',st);setTimeout(()=>toast('Tip: export a backup in Settings → Your data'),2500)}}catch(e){}}
 function maybeOnboard(){if(st.profile&&st.profile.onboarded)return;openOnboarding()}
 function openOnboarding(){
   const p={name:'',goal:'tone',level:'some',bw:'132',bu:U(),age:'31',ht:'',...(st.profile||{})};if(!GOALF[p.goal])p.goal='tone';let step=0;
@@ -2330,7 +2427,7 @@ function openRoutine(kind){
 })();
 let iosVoiceReady=false;
 document.addEventListener('pointerdown',()=>{if(!iosVoiceReady){iosVoiceReady=true;try{if('speechSynthesis' in window){const u=new SpeechSynthesisUtterance(' ');u.volume=0;speechSynthesis.speak(u)}}catch(e){}}audioCtx();if(TM&&!AU.at&&!AU.nodes.length)scheduleChime((TM.end-Date.now())/1000)},true);
-applyTheme();render();cloudInit().finally(()=>{if(checkBadges().length)render();maybeOnboard()});setInterval(onTick,250);onTick();
+applyTheme();render();ldbLoad().then(ch=>{if(ch){applyTheme();startEl.value=st.settings.start;render()}},()=>{}).finally(()=>cloudInit().finally(()=>{if(checkBadges().length)render();maybeOnboard();ldbQueue();backupNudge()}));setInterval(onTick,250);onTick();
 </script>
 
 </body></html>
